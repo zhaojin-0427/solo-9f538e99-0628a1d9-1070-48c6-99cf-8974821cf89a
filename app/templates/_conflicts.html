@@ -1,0 +1,26 @@
+<ul>
+  {% for c in conflict.conflicts %}
+  <li>
+    <strong>
+      {% if c.kind == 'coincident' %}重合线段冲突{% else %}相交/相触线型冲突{% endif %}
+    </strong>
+    ：系列
+    <strong>{{ c.series_names | join('、') }}</strong>
+    （ID：{{ c.series | join('、') }}）
+    涉及图：<strong>{{ c.chart_names | join('、') }}</strong>
+    <div class="muted">{{ c.reason }}</div>
+    {% if c.edges %}
+    <ul>
+      {% for e in c.edges %}
+      <li class="small">
+        系列 {{ e.series_names | join(' / ') }} 在图
+        {{ e.chart_names | join('、') }} 中相交或相触
+      </li>
+      {% endfor %}
+    </ul>
+    {% endif %}
+  </li>
+  {% else %}
+  <li class="muted">（无更细的冲突明细）</li>
+  {% endfor %}
+</ul>

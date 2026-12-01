@@ -1,0 +1,14 @@
+services:
+  web:
+    build: .
+    ports:
+      - "8000:8000"
+    volumes:
+      - proof_data:/app/data
+    environment:
+      # SQLite database file lives in the named volume so proofs survive restarts.
+      - PROOF_DB=/app/data/proofs.db
+    restart: unless-stopped
+
+volumes:
+  proof_data:

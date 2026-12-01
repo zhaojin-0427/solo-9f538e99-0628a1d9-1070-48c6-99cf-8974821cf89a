@@ -1,0 +1,38 @@
+{% extends "base.html" %}
+{% block title %}稿件列表 · 黑白讲义校样{% endblock %}
+{% block content %}
+<h2>讲义稿件</h2>
+
+<table>
+  <thead>
+    <tr><th>ID</th><th>名称</th><th>等距横坐标点数</th><th>创建时间</th><th></th></tr>
+  </thead>
+  <tbody>
+  {% for ms in manuscripts %}
+    <tr>
+      <td>{{ ms.id }}</td>
+      <td>{{ ms.name }}</td>
+      <td>{{ ms.n_points }}</td>
+      <td class="muted">{{ ms.created_at }}</td>
+      <td><a class="btn" href="{{ url_for('main.manuscript', manuscript_id=ms.id) }}">打开</a></td>
+    </tr>
+  {% else %}
+    <tr><td colspan="5" class="muted">还没有稿件。</td></tr>
+  {% endfor %}
+  </tbody>
+</table>
+
+<h2>新建稿件</h2>
+<form method="post" action="{{ url_for('main.create_manuscript') }}">
+  <p>
+    <label>稿件名称 <input type="text" name="name" placeholder="例如：物理实验讲义第 3 讲"></label>
+  </p>
+  <p>
+    <label>等距横坐标点数（每张图共用，2–40）
+      <input type="number" name="n_points" min="2" max="40" value="6" required>
+    </label>
+  </p>
+  <button type="submit">创建</button>
+  <p class="muted">每份稿件最多 4 张图、10 个系列；各图只填系列在这些横坐标上的整数纵值。</p>
+</form>
+{% endblock %}

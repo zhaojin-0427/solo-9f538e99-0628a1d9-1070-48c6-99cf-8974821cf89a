@@ -1,0 +1,146 @@
+{% extends "base.html" %}
+{% block title %}{{ m.name }} · 校样{% endblock %}
+{% block content %}
+<p><a href="{{ url_for('main.index') }}">← 返回稿件列表</a></p>
+<h2>{{ m.name }}
+  <span class="muted">（横坐标 {{ m.n_points }} 个等距点 · 最多 {{ max_charts }} 图 / {{ max_series }} 系列）</span>
+</h2>
+
+<!-- 系列维护 -->
+<h3>① 系列（全稿最多 {{ max_series }} 个，当前 {{ series|length }} 个）</h3>
+<table>
+  <thead><tr><th>ID</th><th>系列名</th><th>签样固定情况</th></tr></thead>
+  <tbody>
+  {% for s in series %}
+    <tr>
+      <td>{{ s.id }}</td>
+      <td>{{ s.name }}</td>
+      <td>
+        {% if s.id in frozen %}
+          <span class="tag signed">已签样固定</span>
+          <span class="small">
+            拆出：{{ '是' if frozen[s.id].extracted else '否' }}
+            {% if frozen[s.id].style %} · 线型：{{ frozen[s.id].style }}{% endif %}
+          </span>
+        {% else %}
+          <span class="muted">未固定</span>
+        {% endif %}
+      </td>
+    </tr>
+  {% else %}
+    <tr><td colspan="3" class="muted">尚未添加系列。</td></tr>
+  {% endfor %}
+  </tbody>
+</table>
+{% if series|length < max_series %}
+<form method="post" action="{{ url_for('main.add_series', manuscript_id=m.id) }}" style="margin-top:8px">
+  <input type="text" name="name" placeholder="新系列名称" required>
+  <button type="submit">添加系列</button>
+</form>
+{% endif %}
+
+<!-- 图与数据录入 -->
+<h3>② 图与纵值录入（整数，空格或逗号分隔，每线 {{ m.n_points }} 个值）</h3>
+{% for chart in charts %}
+  {% set is_signed = chart.id in approved %}
+  <div class="sheet">
+    <h3 style="margin-top:4px">图：{{ chart.name }}
+      {% if is_signed %}<span class="tag signed">已签样（不可修改）</span>
+      {% else %}<span class="tag">未签样（可替换重校）</span>{% endif %}
+    </h3>
+    <form method="post" action="{{ url_for('main.update_chart', chart_id=chart.id) }}">
+      <table>
+        <thead>
+          <tr>
+            <th style="width:160px">系列</th>
+            <th>各横坐标整数纵值（留空表示该线不出现于此图）</th>
+          </tr>
+        </thead>
+        <tbody>
+        {% for s in series %}
+          {% set existing = chart_rows_map[chart.id] | selectattr('series_id','equalto',s.id) | list %}
+          <tr>
+            <td>{{ s.name }}</td>
+            <td>
+              <input class="yval" type="text" name="y_{{ s.id }}"
+                value="{{ existing[0].y_values | join(' ') if existing else '' }}"
+                {% if is_signed %}disabled{% endif %}
+                placeholder="{{ m.n_points }} 个整数">
+            </td>
+          </tr>
+        {% endfor %}
+        </tbody>
+      </table>
+      <p style="margin-bottom:4px">
+        <button type="submit" {% if is_signed %}disabled{% endif %}>保存此图数据</button>
+        <span class="muted">保存后点下方「重新校样」生效；已签样的图不接受修改。</span>
+      </p>
+    </form>
+  </div>
+{% else %}
+  <p class="muted">还没有图。</p>
+{% endfor %}
+
+{% if charts|length < max_charts %}
+<form method="post" action="{{ url_for('main.add_chart', manuscript_id=m.id) }}" style="margin-top:8px">
+  <input type="text" name="name" placeholder="新图名称，例如：图1 电压-电流" required>
+  <button type="submit">添加图</button>
+</form>
+{% endif %}
+
+<!-- 校样控制 -->
+<h3>③ 校样</h3>
+<form method="post" action="{{ url_for('main.make_proof', manuscript_id=m.id) }}">
+  <button type="submit" {% if not charts %}disabled{% endif %}>
+    {{ '重新校样' if proof else '开始校样' }}
+  </button>
+  <span class="muted">
+    自动分配三种线型并最小化全稿拆出系列数；已签样图的线型/拆出状态作为冻结约束。
+  </span>
+</form>
+
+{% if conflict and not proof %}
+  <div class="conflict">
+    <strong>当前数据无法排开，且尚无历史校样可用。</strong>
+    {% include "_conflicts.html" %}
+  </div>
+{% elif conflict %}
+  <div class="conflict">
+    <strong>最近一次校样未能排开，仍使用上次校样
+      （#{{ conflict.kept_current_proof_id or proof.id }}）。冲突明细：</strong>
+    {% include "_conflicts.html" %}
+  </div>
+{% endif %}
+
+<!-- 校样预览与签样 -->
+{% if proof %}
+<h3>④ 校样预览（校样 #{{ proof.id }}，{{ proof.created_at }}）</h3>
+{% if proof_stale %}
+  <div class="flash error">
+    校样之后新增过系列或改动了数据，下方预览对新系列使用占位线型，请重新校样后再签样。
+  </div>
+{% endif %}
+<p class="small">
+  线型分配：
+  {% for sid_str, style in proof.styles.items() %}
+    系列 {{ sid_str }}={{ style }}；
+  {% endfor %}
+  拆出系列：{{ proof.extracted | map('string') | join('、') if proof.extracted else '无' }}
+</p>
+{% for chart in charts %}
+  <div class="sheet">
+    <h3 style="margin-top:4px">{{ chart.name }}
+      {% if chart.id in approved %}<span class="tag signed">已签样</span>{% endif %}
+    </h3>
+    {{ svgs[chart.id] | safe }}
+    <form class="inline" method="post"
+          action="{{ url_for('main.approve_chart', chart_id=chart.id) }}">
+      <button type="submit" class="secondary"
+        {% if chart.id in approved %}disabled{% endif %}>
+        {{ '已签样' if chart.id in approved else '签样此图（固定线型与拆出状态）' }}
+      </button>
+    </form>
+  </div>
+{% endfor %}
+{% endif %}
+{% endblock %}
