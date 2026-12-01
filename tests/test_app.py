@@ -1,5 +1,6 @@
 """End-to-end tests through the Flask test client with a throwaway SQLite DB."""
 
+import json
 import os
 import sys
 import tempfile
@@ -277,3 +278,257 @@ def test_manuscript_limits_enforced(app, client):
     resp = client.post(f"/manuscripts/{ms_id}/charts",
                        data={"name": "第五图"}, follow_redirects=True)
     assert "最多 4 张图" in resp.get_data(as_text=True)
+
+
+# ---------------------------------------------------------------------
+# Regression tests for the manuscript-page fixes:
+#   * preview renders the LAST SUCCESSFUL proof's snapshot, never new entries;
+#   * sign-off requires entry values to match that snapshot;
+#   * signing a chart freezes only the series appearing in that chart;
+#   * failed re-proofs keep the old preview but other unchanged charts still
+#     sign; legacy DB mis-locks are repaired on startup;
+#   * proofs without a stored y-value snapshot demand re-proofing.
+# ---------------------------------------------------------------------
+
+def _chart_value_map(conn, chart_id):
+    return db.chart_values(conn, chart_id)
+
+
+def test_approve_rejects_chart_whose_entered_values_drifted(app, client):
+    """Old bug: after swapping a chart the old proof's numbering previewed the
+    NEW y-values and the TA could still sign the chart off."""
+    ms_id = _create_manuscript(client, n_points=2)
+    _add_series(client, ms_id, ["A", "B", "C"])
+    _add_chart(client, ms_id, "图1")
+    _save_chart(client, 1, {"y_1": "0 1", "y_2": "1 0"})
+    _proof(client, ms_id)
+    # Replace the chart data but do NOT re-proof.
+    _save_chart(client, 1, {"y_1": "0 1", "y_2": "2 1", "y_3": "1 0"})
+    resp = _approve(client, 1)
+    body = resp.get_data(as_text=True)
+    assert "不一致" in body
+    with db.get_conn(app.db_path()) as conn:
+        assert not db.is_chart_approved(conn, 1)
+        # The entry area keeps the newly typed values (editing can resume).
+        assert _chart_value_map(conn, 1) == {1: [0, 1], 2: [2, 1], 3: [1, 0]}
+        proof = db.current_proof(conn, ms_id)
+        # The preview snapshot still holds the values as they were at proof time.
+        assert proof["chart_values"]["1"] == {
+            "1": [0, 1], "2": [1, 0],
+        }
+    # The page explains the mismatch and offers no active sign-off button.
+    page = client.get(f"/manuscripts/{ms_id}").get_data(as_text=True)
+    assert "录入纵值与当前校样预览不一致" in page
+    assert "disabled" in page
+    # Once a successful re-proof covers the new data, signing works again.
+    _proof(client, ms_id)
+    resp = _approve(client, 1)
+    assert "已签样" in resp.get_data(as_text=True)
+    with db.get_conn(app.db_path()) as conn:
+        assert db.is_chart_approved(conn, 1)
+
+
+def test_failed_reproof_keeps_preview_but_unchanged_chart_still_signs(app, client):
+    """A changed chart that cannot be re-arranged must not block sign-off of
+    other, unchanged charts; the preview keeps the last successful proof."""
+    ms_id = _create_manuscript(client, n_points=5)
+    _add_series(client, ms_id, ["甲", "乙", "丙", "丁"])
+    _add_chart(client, ms_id, "图1")
+    _add_chart(client, ms_id, "图2")
+    # Chart 1: triangle among 甲/乙/丙, 丁 conflict-free; no extraction needed.
+    _save_chart(client, 1, {
+        "y_1": "1 3 2 4 5", "y_2": "5 4 2 3 1", "y_3": "2 5 2 1 4",
+        "y_4": "9 8 7 6 5",
+    })
+    # Chart 2 is harmless and only carries 丁 initially.
+    _save_chart(client, 2, {"y_4": "1 2 3 4 5"})
+    _proof(client, ms_id)
+    with db.get_conn(app.db_path()) as conn:
+        first_id = db.current_proof(conn, ms_id)["id"]
+    # Sign chart 1: only the series drawn in it (all four) are frozen, and
+    # freeze rows for chart 1 must not leak into any other chart.
+    resp = _approve(client, 1)
+    assert "已签样" in resp.get_data(as_text=True)
+    with db.get_conn(app.db_path()) as conn:
+        assert set(db.freeze_map(conn, ms_id)) == {1, 2, 3, 4}
+        chart1_frozen = [
+            r["series_id"] for r in conn.execute(
+                "SELECT series_id FROM chart_freeze WHERE chart_id = 1 ORDER BY series_id"
+            )
+        ]
+        assert chart1_frozen == [1, 2, 3, 4]
+        assert conn.execute(
+            "SELECT 1 FROM chart_freeze WHERE chart_id = 2 LIMIT 1"
+        ).fetchone() is None
+
+    # Replace the still-unsigned chart 2 with a K4 over all four frozen-kept
+    # series: re-proof fails and the previous proof remains the preview.
+    _save_chart(client, 2, {
+        "y_1": "1 3 2 4 5", "y_2": "5 4 2 3 1",
+        "y_3": "2 5 2 1 4", "y_4": "4 2 2 5 3",
+    })
+    resp = _proof(client, ms_id)
+    body = resp.get_data(as_text=True)
+    assert "排不开" in body
+    with db.get_conn(app.db_path()) as conn:
+        assert db.current_proof(conn, ms_id)["id"] == first_id
+        conflict = db.latest_conflict(conn, ms_id)
+        assert conflict["conflicts"]
+        # The new-draft conflict names the replaced unsigned chart 2.
+        assert "图2" in conflict["conflicts"][0]["chart_names"]
+
+    # The changed chart 2 cannot be signed: entry no longer matches the
+    # retained proof snapshot. The POST is refused and no freeze is written.
+    resp = _approve(client, 2)
+    assert "不一致" in resp.get_data(as_text=True)
+    with db.get_conn(app.db_path()) as conn:
+        assert not db.is_chart_approved(conn, 2)
+        # Newly typed values remain in the entry area for continued editing.
+        assert db.chart_values(conn, 2) == {
+            1: [1, 3, 2, 4, 5], 2: [5, 4, 2, 3, 1],
+            3: [2, 5, 2, 1, 4], 4: [4, 2, 2, 5, 3],
+        }
+
+    # Restore chart 2 to its proof-time values (still no successful re-proof
+    # in between, so the retained proof stays current). It now matches the
+    # preview snapshot again and signs even though the earlier re-proof failed.
+    _save_chart(client, 2, {"y_4": "1 2 3 4 5"})
+    resp = _approve(client, 2)
+    assert "已签样" in resp.get_data(as_text=True)
+    with db.get_conn(app.db_path()) as conn:
+        assert db.is_chart_approved(conn, 2)
+        # Signing chart 2 freezes only 丁 -- no phantom locks on 甲/乙/丙.
+        chart2_frozen = [
+            r["series_id"] for r in conn.execute(
+                "SELECT series_id FROM chart_freeze WHERE chart_id = 2 ORDER BY series_id"
+            )
+        ]
+        assert chart2_frozen == [4]
+
+    page = client.get(f"/manuscripts/{ms_id}").get_data(as_text=True)
+    assert f"校样 #{first_id}" in page  # retained preview still rendered
+
+
+def test_signing_chart_freezes_only_series_present_in_that_chart(app, client):
+    """Old bug: approving one chart locked manuscript-wide series that were
+    never drawn in it, which could make later re-proofs falsely unsolvable."""
+    ms_id = _create_manuscript(client, n_points=2)
+    _add_series(client, ms_id, ["A", "B", "C", "D"])
+    _add_chart(client, ms_id, "图1")
+    _add_chart(client, ms_id, "图2")
+    _save_chart(client, 1, {"y_1": "0 1", "y_2": "1 0"})
+    _save_chart(client, 2, {"y_3": "0 1", "y_4": "1 0"})
+    _proof(client, ms_id)
+    _approve(client, 1)
+    with db.get_conn(app.db_path()) as conn:
+        assert set(db.freeze_map(conn, ms_id)) == {1, 2}
+        rows = conn.execute(
+            "SELECT series_id FROM chart_freeze WHERE chart_id = 1 ORDER BY series_id"
+        ).fetchall()
+        assert [r["series_id"] for r in rows] == [1, 2]
+
+    # The unsigned series stay free: adding a K4 over 丙/丁 plus two fresh
+    # touching lines must remain solvable (extract one), instead of failing
+    # because of phantom locks.
+    _save_chart(client, 2, {
+        "y_1": "1 3", "y_2": "5 4", "y_3": "2 5", "y_4": "4 2",
+    })
+    resp = _proof(client, ms_id)
+    assert "校样完成" in resp.get_data(as_text=True)
+    with db.get_conn(app.db_path()) as conn:
+        proof = db.current_proof(conn, ms_id)
+        # Frozen 甲/乙 remain non-extracted; extraction happens among free ids.
+        assert not ({1, 2} & set(proof["extracted"]))
+
+
+def test_startup_migration_repairs_legacy_over_broad_freezes(app, client):
+    """Old DB volumes may contain freeze rows for series absent from the
+    signed chart; re-opening the app must remove exactly those mis-locks."""
+    ms_id = _create_manuscript(client, n_points=2)
+    _add_series(client, ms_id, ["A", "B", "C"])
+    _add_chart(client, ms_id, "图1")
+    # Chart 1 contains only series 1 and 2.
+    _save_chart(client, 1, {"y_1": "0 1", "y_2": "1 0"})
+    _proof(client, ms_id)
+    path = app.db_path()
+    with db.get_conn(path) as conn:
+        proof_id = db.current_proof(conn, ms_id)["id"]
+        # Simulate the legacy bug: freeze all three series on signing chart 1.
+        for sid, style in ((1, "solid"), (2, "dashed"), (3, "dotted")):
+            conn.execute(
+                "INSERT INTO chart_freeze"
+                " (chart_id, series_id, proof_id, extracted, style)"
+                " VALUES (1, ?, ?, 0, ?)", (sid, proof_id, style))
+        # Pretend the volume predates the migration so it re-runs on re-open.
+        conn.execute("PRAGMA user_version = 0")
+        assert set(db.freeze_map(conn, ms_id)) == {1, 2, 3}
+    # Re-open the same SQLite volume: migration must drop only the phantom row.
+    create_app(database_path=path)
+    with db.get_conn(path) as conn:
+        frozen = db.freeze_map(conn, ms_id)
+        assert set(frozen) == {1, 2}
+        assert db.is_chart_approved(conn, 1)  # legitimate sign-off still queryable
+    # Migration is idempotent.
+    create_app(database_path=path)
+    with db.get_conn(path) as conn:
+        assert set(db.freeze_map(conn, ms_id)) == {1, 2}
+
+
+def test_legacy_proof_without_snapshot_requires_reproof(app, client):
+    """Proofs written before snapshots existed must not be signable: prompt a
+    fresh proof, and only then preview / sign-off."""
+    ms_id = _create_manuscript(client, n_points=2)
+    _add_series(client, ms_id, ["A", "B"])
+    _add_chart(client, ms_id, "图1")
+    _save_chart(client, 1, {"y_1": "0 1", "y_2": "1 0"})
+    _proof(client, ms_id)
+    path = app.db_path()
+    with db.get_conn(path) as conn:
+        row = conn.execute(
+            "SELECT id, payload FROM proof WHERE manuscript_id = ?",
+            (ms_id,),
+        ).fetchone()
+        payload = json.loads(row["payload"])
+        del payload["chart_values"]  # emulate a legacy proof
+        conn.execute("UPDATE proof SET payload = ? WHERE id = ?",
+                     (json.dumps(payload, ensure_ascii=False), row["id"]))
+    page = client.get(f"/manuscripts/{ms_id}").get_data(as_text=True)
+    assert "旧校样没有保存纵值快照" in page
+    assert "请先重新校样" in page
+    # Direct POST is refused as well, even though entry values match.
+    resp = _approve(client, 1)
+    assert "未保存纵值快照" in resp.get_data(as_text=True)
+    with db.get_conn(path) as conn:
+        assert not db.is_chart_approved(conn, 1)
+    # Re-proof stores a snapshot and sign-off works.
+    _proof(client, ms_id)
+    page = client.get(f"/manuscripts/{ms_id}").get_data(as_text=True)
+    assert "旧校样没有保存纵值快照" not in page
+    assert "<svg" in page
+    resp = _approve(client, 1)
+    assert "已签样" in resp.get_data(as_text=True)
+
+
+def test_entered_values_and_retained_preview_survive_restart(app, client):
+    """New y-values stay in the entry area and the old preview stays usable
+    after the process re-opens the same SQLite volume."""
+    ms_id = _create_manuscript(client, n_points=2)
+    _add_series(client, ms_id, ["A", "B"])
+    _add_chart(client, ms_id, "图1")
+    _save_chart(client, 1, {"y_1": "0 1", "y_2": "1 0"})
+    _proof(client, ms_id)
+    with db.get_conn(app.db_path()) as conn:
+        first_id = db.current_proof(conn, ms_id)["id"]
+    # Edit the entry area without re-proofing (values remain editable).
+    _save_chart(client, 1, {"y_1": "9 8", "y_2": "7 6"})
+    path = app.db_path()
+    # Restart the application against the same volume.
+    create_app(database_path=path)
+    page = client.get(f"/manuscripts/{ms_id}").get_data(as_text=True)
+    # Entry area still shows the newly typed values.
+    assert 'name="y_1"' in page and "9 8" in page
+    # The preview still renders the last successful proof's old y-values.
+    assert f"校样 #{first_id}" in page
+    with db.get_conn(path) as conn:
+        assert db.current_proof(conn, ms_id)["id"] == first_id
+        assert _chart_value_map(conn, 1) == {1: [9, 8], 2: [7, 6]}

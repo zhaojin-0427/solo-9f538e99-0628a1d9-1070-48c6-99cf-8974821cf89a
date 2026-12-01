@@ -70,6 +70,22 @@ CREATE TABLE IF NOT EXISTS chart_freeze (
 );
 """
 
+# Idempotent startup migrations, applied in order and tracked by
+# PRAGMA user_version. Each statement must be safe to run on old volumes.
+MIGRATIONS = [
+    # v1: the old approve route froze EVERY series of the manuscript-wide
+    # proof, even series absent from the signed chart. Those over-broad locks
+    # could make later re-proofs falsely report "no solution". Signed charts
+    # are immutable, so a freeze row without a matching chart_series row is
+    # always a legacy mis-lock and can be safely dropped.
+    """DELETE FROM chart_freeze
+       WHERE NOT EXISTS (
+           SELECT 1 FROM chart_series cs
+           WHERE cs.chart_id = chart_freeze.chart_id
+             AND cs.series_id = chart_freeze.series_id
+       )""",
+]
+
 
 _DEFAULT_PATH = None
 
@@ -100,7 +116,18 @@ def init_db(path=None):
         ).fetchone()
         if not already:
             conn.executescript(SCHEMA)
+        _apply_migrations(conn)
         conn.commit()
+
+
+def _apply_migrations(conn):
+    """Run pending idempotent migrations tracked by PRAGMA user_version."""
+    version = conn.execute("PRAGMA user_version").fetchone()[0]
+    for index, statement in enumerate(MIGRATIONS, start=1):
+        if index <= version:
+            continue
+        conn.execute(statement)
+        conn.execute(f"PRAGMA user_version = {index}")
 
 
 @contextmanager

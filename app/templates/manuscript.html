@@ -47,6 +47,13 @@
     <h3 style="margin-top:4px">图：{{ chart.name }}
       {% if is_signed %}<span class="tag signed">已签样（不可修改）</span>
       {% else %}<span class="tag">未签样（可替换重校）</span>{% endif %}
+      {% if proof and not is_signed %}
+        {% if proof_legacy or not chart_status[chart.id].covered %}
+          <span class="tag warn">当前校样未覆盖此图，请重新校样</span>
+        {% elif not chart_status[chart.id].synced %}
+          <span class="tag warn">录入纵值与当前校样预览不一致，请重新校样</span>
+        {% endif %}
+      {% endif %}
     </h3>
     <form method="post" action="{{ url_for('main.update_chart', chart_id=chart.id) }}">
       <table>
@@ -101,23 +108,35 @@
 
 {% if conflict and not proof %}
   <div class="conflict">
-    <strong>当前数据无法排开，且尚无历史校样可用。</strong>
+    <strong>当前新稿数据无法排开，且尚无成功校样可用。冲突的图与系列：</strong>
     {% include "_conflicts.html" %}
   </div>
 {% elif conflict %}
   <div class="conflict">
-    <strong>最近一次校样未能排开，仍使用上次校样
-      （#{{ conflict.kept_current_proof_id or proof.id }}）。冲突明细：</strong>
+    <strong>新稿重新校样排不开，预览仍沿用上一次成功校样
+      （#{{ conflict.kept_current_proof_id or proof.id }}）的纵值、线型与拆出结果。
+      新稿冲突的图与系列如下：</strong>
     {% include "_conflicts.html" %}
   </div>
 {% endif %}
 
 <!-- 校样预览与签样 -->
 {% if proof %}
-<h3>④ 校样预览（校样 #{{ proof.id }}，{{ proof.created_at }}）</h3>
-{% if proof_stale %}
+<h3>④ 校样预览（最近一次成功校样 #{{ proof.id }}，{{ proof.created_at }}）</h3>
+{% if proof_legacy %}
   <div class="flash error">
-    校样之后新增过系列或改动了数据，下方预览对新系列使用占位线型，请重新校样后再签样。
+    该旧校样没有保存纵值快照，无法确认与当前录入是否一致，也不能签样。
+    请先重新校样，成功后再查看预览和签样。
+  </div>
+{% else %}
+<p class="small muted">
+  预览固定使用该校样保存的纵值、线型与拆出结果；录入区的新纵值在下次成功校样前
+  不会改变预览。
+</p>
+{% endif %}
+{% if proof_stale and not proof_legacy %}
+  <div class="flash error">
+    校样之后新增过系列或改动了数据，新增系列尚无线型，请重新校样后再签样。
   </div>
 {% endif %}
 <p class="small">
@@ -131,13 +150,32 @@
   <div class="sheet">
     <h3 style="margin-top:4px">{{ chart.name }}
       {% if chart.id in approved %}<span class="tag signed">已签样</span>{% endif %}
+      {% if not proof_legacy %}
+        {% if not chart_status[chart.id].covered %}
+          <span class="tag warn">此图不在当前校样中，请重新校样</span>
+        {% elif not chart_status[chart.id].synced and chart.id not in approved %}
+          <span class="tag warn">录入已改、预览仍为校样时纵值，签样前请重新校样</span>
+        {% endif %}
+      {% endif %}
     </h3>
-    {{ svgs[chart.id] | safe }}
+    {% if proof_legacy or not chart_status[chart.id].covered %}
+      <p class="muted">当前校样未保存此图的纵值，无预览；请重新校样成功后再签样。</p>
+    {% else %}
+      {{ svgs[chart.id] | safe }}
+    {% endif %}
+    {% set can_sign = (chart.id not in approved) and (not proof_legacy)
+                      and chart_status[chart.id].covered
+                      and chart_status[chart.id].synced %}
     <form class="inline" method="post"
           action="{{ url_for('main.approve_chart', chart_id=chart.id) }}">
       <button type="submit" class="secondary"
-        {% if chart.id in approved %}disabled{% endif %}>
-        {{ '已签样' if chart.id in approved else '签样此图（固定线型与拆出状态）' }}
+        {% if not can_sign %}disabled{% endif %}>
+        {% if chart.id in approved %}已签样
+        {% elif proof_legacy %}旧校样缺纵值，请先重新校样
+        {% elif not chart_status[chart.id].covered %}请先重新校样
+        {% elif not chart_status[chart.id].synced %}录入与校样不一致，请先重新校样
+        {% else %}签样此图（固定本图出现系列的线型与拆出状态）
+        {% endif %}
       </button>
     </form>
   </div>
